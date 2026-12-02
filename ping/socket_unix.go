@@ -69,6 +69,14 @@ func listenPacket(privileged bool, controlFunc control.Func, destination netip.A
 			return nil, E.Cause(err, "setsockopt()")
 		}
 	}
+	if !privileged {
+		// Datagram ICMP sockets only report Time Exceeded / Unreachable
+		// through the error queue.
+		err = enableRecvErr(fd, destination.Is6())
+		if err != nil {
+			return nil, E.Cause(err, "setsockopt()")
+		}
+	}
 
 	bindAddress := netip.IPv4Unspecified()
 	if destination.Is6() {

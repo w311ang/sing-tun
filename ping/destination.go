@@ -305,7 +305,20 @@ func (d *Destination) readIPv4(buffer *buf.Buffer) bool {
 		}
 		addr = addr.Unmap()
 		icmpHdr := header.ICMPv4(buffer.Bytes())
-		if icmpHdr.Type() != header.ICMPv4EchoReply {
+		switch icmpHdr.Type() {
+		case header.ICMPv4EchoReply:
+		case header.ICMPv4TimeExceeded, header.ICMPv4DstUnreachable:
+			// Rebuilt from the socket error queue by UnprivilegedConn.
+			ipHdr := header.IPv4(buffer.ExtendHeader(header.IPv4MinimumSize))
+			ipHdr.Encode(&header.IPv4Fields{
+				SrcAddr:     addr,
+				DstAddr:     netip.IPv4Unspecified(),
+				Protocol:    uint8(header.ICMPv4ProtocolNumber),
+				TTL:         uint8(ttl),
+				TotalLength: uint16(buffer.Len()),
+			})
+			return d.rewriteICMPv4Error(ipHdr, header.ICMPv4(ipHdr.Payload()))
+		default:
 			return false
 		}
 		clientSource, originalIdent, loaded := d.requests.take(requestKey{
@@ -475,10 +488,7 @@ func (d *Destination) WritePacket(packet *buf.Buffer) error {
 		wireICMP := header.ICMPv4(wirePayload)
 		wireICMP.SetIdent(key.wireIdentifier)
 		wireICMP.SetChecksum(header.ICMPv4Checksum(wireICMP, 0))
-		ttl := -1
-		if !d.conn.isLinuxUnprivileged() {
-			ttl = int(ipHdr.TTL())
-		}
+		ttl := int(ipHdr.TTL())
 		d.logger.TraceContext(d.ctx, "write ICMPv4 echo request from ", source, " to ", destination, " id ", icmpHdr.Ident(), " seq ", icmpHdr.Sequence())
 		err := d.conn.writeTo(wirePayload, destination, ttl)
 		if err != nil {
@@ -512,10 +522,7 @@ func (d *Destination) WritePacket(packet *buf.Buffer) error {
 			Dst:    ipHdr.DestinationAddressSlice(),
 		}))
 	}
-	hopLimit := -1
-	if !d.conn.isLinuxUnprivileged() {
-		hopLimit = int(ipHdr.HopLimit())
-	}
+	hopLimit := int(ipHdr.HopLimit())
 	d.logger.TraceContext(d.ctx, "write ICMPv6 echo request from ", source, " to ", destination, " id ", icmpHdr.Ident(), " seq ", icmpHdr.Sequence())
 	err := d.conn.writeTo(wirePayload, destination, hopLimit)
 	if err != nil {

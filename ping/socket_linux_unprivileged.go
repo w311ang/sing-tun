@@ -23,6 +23,27 @@ type unprivilegedSocket struct {
 	conn        *net.UDPConn
 	writeAccess sync.Mutex
 	lastTTL     int
+
+	// Errors read from the socket error queue only carry the ICMP part of the
+	// original request, so remember where each sequence number was sent to.
+	destinationAccess sync.Mutex
+	destinations      map[uint16]netip.Addr
+}
+
+func (s *unprivilegedSocket) storeDestination(sequence uint16, destination netip.Addr) {
+	s.destinationAccess.Lock()
+	s.destinations[sequence] = destination
+	s.destinationAccess.Unlock()
+}
+
+func (s *unprivilegedSocket) takeDestination(sequence uint16) (netip.Addr, bool) {
+	s.destinationAccess.Lock()
+	defer s.destinationAccess.Unlock()
+	destination, loaded := s.destinations[sequence]
+	if loaded {
+		delete(s.destinations, sequence)
+	}
+	return destination, loaded
 }
 
 type UnprivilegedConn struct {
@@ -126,8 +147,9 @@ func (c *UnprivilegedConn) WriteTo(b []byte, destination netip.Addr, ttl int) (n
 			return 0, err
 		}
 		sock = &unprivilegedSocket{
-			conn:    packetConn.(*net.UDPConn),
-			lastTTL: -1,
+			conn:         packetConn.(*net.UDPConn),
+			lastTTL:      -1,
+			destinations: make(map[uint16]netip.Addr),
 		}
 		c.mapping[identifier] = sock
 		go c.fetchResponse(sock, identifier)
@@ -149,6 +171,9 @@ func (c *UnprivilegedConn) WriteTo(b []byte, destination netip.Addr, ttl int) (n
 	}
 	if !c.destination.Is6() {
 		destination = destination.Unmap()
+		sock.storeDestination(header.ICMPv4(b).Sequence(), destination)
+	} else {
+		sock.storeDestination(header.ICMPv6(b).Sequence(), destination)
 	}
 	n, err = sock.conn.WriteToUDPAddrPort(b, netip.AddrPortFrom(destination, 0))
 	sock.writeAccess.Unlock()
@@ -173,7 +198,25 @@ func (c *UnprivilegedConn) fetchResponse(sock *unprivilegedSocket, identifier ui
 		if err != nil {
 			buffer.Release()
 			cmsgBuffer.Release()
-			return
+			if E.IsTimeout(err) || E.IsClosed(err) {
+				return
+			}
+			// With IP_RECVERR a pending ICMP error is reported as a read error
+			// (e.g. EHOSTUNREACH); the details are on the error queue.
+			responses, drained := c.readErrorQueue(sock, identifier)
+			if !drained {
+				return
+			}
+			for i, response := range responses {
+				if !c.deliver(response) {
+					for _, remaining := range responses[i+1:] {
+						remaining.Buffer.Release()
+						remaining.Cmsg.Release()
+					}
+					return
+				}
+			}
+			continue
 		}
 		buffer.Truncate(n)
 		cmsgBuffer.Truncate(oobN)
@@ -182,22 +225,35 @@ func (c *UnprivilegedConn) fetchResponse(sock *unprivilegedSocket, identifier ui
 				icmpHdr := header.ICMPv4(buffer.Bytes())
 				icmpHdr.SetIdent(identifier)
 				icmpHdr.SetChecksum(header.ICMPv4Checksum(icmpHdr, 0))
+				if icmpHdr.Type() == header.ICMPv4EchoReply {
+					sock.takeDestination(icmpHdr.Sequence())
+				}
 			} else {
 				icmpHdr := header.ICMPv6(buffer.Bytes())
 				icmpHdr.SetIdent(identifier)
+				if icmpHdr.Type() == header.ICMPv6EchoReply {
+					sock.takeDestination(icmpHdr.Sequence())
+				}
 			}
 		}
-		select {
-		case c.receiveChan <- &unprivilegedResponse{
+		if !c.deliver(&unprivilegedResponse{
 			Buffer: buffer,
 			Cmsg:   cmsgBuffer,
 			Addr:   addr.Addr(),
-		}:
-		case <-c.ctx.Done():
-			buffer.Release()
-			cmsgBuffer.Release()
+		}) {
 			return
 		}
+	}
+}
+
+func (c *UnprivilegedConn) deliver(response *unprivilegedResponse) bool {
+	select {
+	case c.receiveChan <- response:
+		return true
+	case <-c.ctx.Done():
+		response.Buffer.Release()
+		response.Cmsg.Release()
+		return false
 	}
 }
 
